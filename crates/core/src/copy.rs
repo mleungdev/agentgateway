@@ -275,6 +275,8 @@ struct CopyBuf<'a, R: ?Sized, W: ?Sized> {
 	buf: Option<Bytes>,
 	metrics: &'a ConnectionResult,
 	amt: u64,
+	// Whether the writer has accepted bytes since it was last flushed.
+	need_flush: bool,
 }
 
 async fn copy_buf<'a, R, W>(
@@ -294,6 +296,7 @@ where
 		buf: None,
 		metrics,
 		amt: 0,
+		need_flush: false,
 	}
 	.await
 }
@@ -313,7 +316,22 @@ where
 			let buffer = if let Some(buffer) = me.buf.take() {
 				buffer
 			} else {
-				ready!(Pin::new(&mut *me.reader).poll_bytes(cx))?
+				match Pin::new(&mut *me.reader).poll_bytes(cx) {
+					Poll::Ready(res) => res?,
+					Poll::Pending => {
+						// The reader has nothing more for now, so flush the writer before we wait on it.
+						// A writer may accept bytes without sending them all: a TLS stream whose socket
+						// would block keeps the encrypted records it could not send, and only sends them
+						// on a later write or flush. Without this flush those bytes wait until the reader
+						// produces more data, which for a request/response protocol (a WebSocket client
+						// waiting on a reply) may be never. Tokio's own copy does the same.
+						if me.need_flush {
+							ready!(AsyncWriteBuf::poll_flush(Pin::new(&mut *me.writer), cx))?;
+							me.need_flush = false;
+						}
+						return Poll::Pending;
+					},
+				}
 			};
 			if buffer.is_empty() {
 				ready!(AsyncWriteBuf::poll_flush(Pin::new(&mut self.writer), cx))?;
@@ -332,6 +350,7 @@ where
 			if i == 0 {
 				return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
 			}
+			me.need_flush = true;
 			if i < our_copy.len() {
 				// We only partially consumed it; store it back for a future call, skipping the number of bytes we did read.
 				our_copy.advance(i);
@@ -486,4 +505,48 @@ pub fn poll_read_buf<T: AsyncRead + ?Sized, B: BufMut>(
 	}
 
 	Poll::Ready(Ok(n))
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex};
+
+	use super::*;
+
+	// The upstream writer holds what it accepts until it is flushed, as a TLS stream does with
+	// records its socket would not take. The client sends one message and then waits for the reply,
+	// sending nothing more. The message must still reach the upstream.
+	#[tokio::test]
+	async fn flushes_buffered_writer_when_reader_is_idle() {
+		let (mut client, downstream) = duplex(64 * 1024);
+		let (upstream, mut server) = duplex(64 * 1024);
+		let upstream = BufWriter::new(upstream);
+		let copy =
+			tokio::spawn(
+				async move { copy_bidirectional(downstream, upstream, &ConnectionResult {}).await },
+			);
+
+		client.write_all(b"session.update").await.unwrap();
+		let mut got = [0u8; 14];
+		tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut got))
+			.await
+			.expect("upstream never received the bytes: the copy left them in the writer")
+			.unwrap();
+		assert_eq!(&got, b"session.update");
+
+		// And in the other direction.
+		server.write_all(b"session.updated").await.unwrap();
+		let mut got = [0u8; 15];
+		tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut got))
+			.await
+			.expect("client never received the reply")
+			.unwrap();
+		assert_eq!(&got, b"session.updated");
+
+		drop(client);
+		drop(server);
+		let _ = tokio::time::timeout(Duration::from_secs(5), copy).await;
+	}
 }
